@@ -1,6 +1,6 @@
 use egui::{Checkbox, Color32, RichText, Ui};
 use egui_extras::{Column, TableBody, TableBuilder};
-use hw_constants::io_regs::LY;
+use hw_constants::io_regs::{LCDC, LY, STAT};
 use interpreter::{cpu::Cpu, ppu::StatMode};
 
 const ROW_HEIGHT: f32 = 18.0;
@@ -49,20 +49,30 @@ pub fn draw_register_table(ui: &mut Ui, dmg_state: &Cpu) {
     ui.separator();
 
     ui.vertical(|ui| {
-        let name = "PPU State";
+        let name = "PPU";
         ui.heading(name);
         TableBuilder::new(ui)
             .id_salt(name)
             .striped(true)
             .column(Column::auto())
             .column(Column::remainder())
-            .header(ROW_HEIGHT, |mut header| {
-                for column_name in ["I/O Register", "Value"] {
-                    header.col(|ui| _ = ui.label(column_name));
-                }
-            })
             .body(|body| {
                 draw_ppu_body(body, dmg_state);
+            });
+    });
+    
+    ui.separator();
+    
+    ui.vertical(|ui| {
+        let name = "IO Video";
+        ui.heading(name);
+        TableBuilder::new(ui)
+            .id_salt(name)
+            .striped(true)
+            .column(Column::auto())
+            .column(Column::remainder())
+            .body(|body| {
+                draw_io_body(body, dmg_state);
             });
     });
 }
@@ -175,10 +185,28 @@ fn draw_ppu_body(body: TableBody<'_>, dmg_state: &Cpu) {
         ("Cycle", format!("{}", dmg_state.memory.ppu.cycles)),
         ("Dots", format!("{}", dmg_state.memory.ppu.dots)),
         ("Mode", mode_string),
-        (
-            "LY",
-            format!("{:#04X}", dmg_state.memory.ppu.debug_read_byte(LY)),
-        ),
+        ("LY", format!("{}", dmg_state.memory.ppu.debug_read_byte(LY))),
+    ];
+
+    body.rows(ROW_HEIGHT, reg_names_and_values.len(), |mut row| {
+        let row_index = row.index();
+        let (name, value) = &reg_names_and_values[row_index];
+
+        row.col(|ui| _ = ui.label(*name));
+        row.col(|ui| {
+            ui.strong(RichText::from(value).monospace());
+        });
+    });
+}
+
+fn io_string(value: u8) -> String {
+    format!("{value:08b} ({value:02X})")
+}
+
+fn draw_io_body(body: TableBody<'_>, dmg_state: &Cpu) {
+    let reg_names_and_values = [
+        ("LCDC", io_string(dmg_state.memory.ppu.debug_read_byte(LCDC))),
+        ("STAT", io_string(dmg_state.memory.ppu.debug_read_byte(STAT))),
     ];
 
     body.rows(ROW_HEIGHT, reg_names_and_values.len(), |mut row| {

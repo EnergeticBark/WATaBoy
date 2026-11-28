@@ -64,30 +64,18 @@ impl AddressBus {
     fn read_special(&mut self, index: u16) -> u8 {
         match index {
             // Delegate reads to the PPU.
-            VRAM_START..VRAM_END | LCDC | STAT | SCY | SCX | LYC | BGP | OBP0 | OBP1 | WY | WX => {
+            BGP | OBP0 | OBP1 | WY | WX => {
                 #[cfg(feature = "waking-counters")]
                 self.waking_reads.log_access(index);
+            
 
-                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
-                self.ppu.read_byte(index, self.clock)*/
-                0xFF
+                self.ppu.read_byte(index)
             }
-
-            OAM_START..OAM_END => {
-                // Block OAM reads during DMA.
-                if self.dma.is_running() {
-                    return 0xFF;
-                }
-
-                #[cfg(feature = "waking-counters")]
-                self.waking_reads.log_access(index);
-
-                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
-                self.ppu.read_byte(index, self.clock)*/
-                0xFF
+            
+            // Delegate reads to the PPU.
+            VRAM_START..VRAM_END | OAM_START..OAM_END | LCDC | STAT | SCY | SCX | LYC | LY  => {
+                self.ppu.read_byte(index)
             }
-
-            LY => self.ppu.read_byte(index),
 
             // Delegate reads to the timers
             DIV | TIMA | TMA | TAC => {
@@ -140,29 +128,9 @@ impl AddressBus {
                 self.mbc.write_byte(index, value);
             }
 
-            // Delegate writes to VRAM to the PPU.
-            VRAM_START..VRAM_END => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
-                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
-                self.ppu.write_byte(index, value, self.clock);
-                self.ppu_est_next_intr();*/
-            }
-
-            // Delegate writes to VRAM to OAM the PPU.
-            OAM_START..OAM_END => {
-                // Block OAM writes during DMA.
-                if self.dma.is_running() {
-                    return;
-                }
-
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
-                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
-                self.ppu.write_byte(index, value, self.clock);
-                self.ppu_est_next_intr();*/
+            // Delegate writes to VRAM and OAM to the PPU.
+            VRAM_START..VRAM_END | OAM_START..OAM_END => {
+                self.ppu.write_byte(index, value);
             }
 
             ECHO_START..ECHO_END => {
@@ -237,27 +205,27 @@ impl AddressBus {
 
                 self.ppu.write_byte(index, value);
             }
-            STAT | LYC => {
+            STAT  => {
                 #[cfg(feature = "waking-counters")]
                 self.waking_writes.log_access(index);
 
-                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
-                self.ppu.write_byte(index, value, self.clock);
+                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);*/
+                self.ppu.write_byte(index, value);
 
-                if !self.ppu.is_disabled() {
+                /*if !self.ppu.is_disabled() {
                     self.ppu
                         .update_stat_interrupt(&mut self.buffer[IF as usize]);
                 }
 
                 self.ppu_est_next_intr();*/
             }
-            SCY | SCX | BGP | OBP0 | OBP1 | WY | WX => {
+            SCY | SCX | LYC | BGP | OBP0 | OBP1 | WY | WX => {
                 #[cfg(feature = "waking-counters")]
                 self.waking_writes.log_access(index);
 
-                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
-                self.ppu.write_byte(index, value, self.clock);
-                self.ppu_est_next_intr();*/
+                //self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
+                self.ppu.write_byte(index, value);
+                //self.ppu_est_next_intr();
             }
 
             // There is *nothing* at these addresses, so they don't have names.
@@ -327,7 +295,7 @@ impl AddressBus {
         }
 
         for _ in 0..2 {
-            self.ppu.tick();
+            self.ppu.tick(&mut self.buffer[IF as usize]);
         }
 
         if self.next_interrupt <= self.clock {
@@ -357,7 +325,7 @@ impl AddressBus {
         }
 
         for _ in 0..u64::from(m_cycles) * 4 {
-            self.ppu.tick();
+            self.ppu.tick(&mut self.buffer[IF as usize]);
         }
 
         if self.next_interrupt <= self.clock {

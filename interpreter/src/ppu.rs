@@ -1,7 +1,9 @@
+pub mod lcd;
 pub mod oam;
 pub mod tiles;
 
 mod bg_fetcher;
+mod dma;
 mod obj_fetcher;
 mod palette;
 mod registers;
@@ -11,19 +13,24 @@ use std::{array, assert_matches, collections::VecDeque};
 pub use registers::{LcdControl, LcdStatus, StatMode};
 
 use hw_constants::{
-    OAM_SIZE, PostBoot, SCREEN_SIZE, VRAM_SIZE,
-    io_regs::{LCDC, LY},
+    OAM_END, OAM_SIZE, PostBoot, VRAM_END, VRAM_SIZE, VRAM_START,
+    io_regs::{BGP, LCDC, LY, LYC, OBP0, OBP1, SCX, SCY, STAT, WX, WY},
 };
 use palette::Palette;
 use registers::IoRegisters;
 
-use crate::ppu::{
-    bg_fetcher::{ColorIndex, Pixel},
-    palette::PaletteSelect,
-};
+use crate::ppu::{bg_fetcher::ColorIndex, dma::Dma, lcd::Lcd, oam::Attributes};
+
+// This PPU implementation is heavily modelled off of DocBoy's with a few optimisations and a bit of refactoring to make it more rust-y.
+// None of these timings or quirks were discovered by me, full credit belongs to: https://github.com/Docheinstein/docboy/
+
+const BYTES_OAM_TILE_NUMBER: u8 = 2;
+
+const OAM_START: u16 = 0xFE00;
 
 const TILE_WIDTH: u8 = 8;
 const TILE_HEIGHT: u8 = 8;
+const TILE_DOUBLE_HEIGHT: u8 = 16;
 const TILE_BYTES: u8 = 16;
 const TILE_ROW_BYTES: u8 = 2;
 
@@ -31,11 +38,25 @@ const TILEMAP_WIDTH: u8 = 32;
 const TILEMAP_HEIGHT: u8 = 32;
 const TILEMAP_CELL_BYTES: u8 = 1;
 
-// This PPU implementation is heavily modelled off of DocBoy's with a few optimisations and a bit of refactoring to make it more rust-y.
-// None of these timings or quirks were discovered by me, full credit belongs to: https://github.com/Docheinstein/docboy/
+const OAM_ENTRY_BYTES: u8 = 4;
+
+const OBJ_COLOR_INDEX_TRANSPARENT: u8 = 0;
+
+const NUMBER_OF_COLORS: u8 = 4;
+
+const BITS_PER_PIXEL: u8 = 2;
+const NUMBER_OF_COLOR_INDEXES: u8 = 4;
+
+fn is_obj_opaque(color_index: u8) -> bool {
+    color_index != OBJ_COLOR_INDEX_TRANSPARENT
+}
 
 #[derive(Debug)]
 enum TickSelector {
+    OamScanEven,
+    OamScanOdd,
+    OamScan77,
+    OamScanDone,
     OamScanAfterTurnOn,
     OamScanAfterTurnOn78,
     OamScanAfterTurnOn79,
@@ -50,8 +71,22 @@ enum TickSelector {
     Hblank454,
     Hblank455,
     HblankLastLine,
+    HblankLastLine453,
+    HblankLastLine454,
+    HblankLastLine455,
     HblankFirstLineAfterTurnOn,
-    // (me) TODO!!!
+    Vblank,
+    Vblank453,
+    Vblank454,
+    Vblank455,
+    VblankLastLine,
+    VblankLastLine2,
+    VblankLastLine3,
+    VblankLastLine4,
+    VblankLastLine7,
+    VblankLastLine453,
+    VblankLastLine454,
+    VblankLastLine455,
 }
 
 // (me) TODO: Possibly refactor this out into a separate file once this is all working.
@@ -65,14 +100,51 @@ enum FetcherTickSelector {
     BgPixelSliceFetcherGetTileDataHigh0,
     BgPixelSliceFetcherGetTileDataHigh1,
     WinPrefetcherGetTile1,
+    WinPixelSliceFetcherGetTileDataLow0,
+    WinPixelSliceFetcherGetTileDataLow1,
+    WinPixelSliceFetcherGetTileDataHigh0,
+    WinPixelSliceFetcherGetTileDataHigh1,
+    BgWinPixelSliceFetcherGetTileDataHigh1,
+    ObjPrefetcherGetTile0,
     ObjPrefetcherGetTile1,
+    ObjPixelSliceFetcherGetTileDataLow0,
+    ObjPixelSliceFetcherGetTileDataLow1,
+    ObjPixelSliceFetcherGetTileDataHigh0,
+    ObjPixelSliceFetcherGetTileDataHigh1AndMergeWithObjFifo,
     PixelSliceFetcherIdle,
-    // (me) TODO!!!
+}
+
+struct PendingWrite {
+    countdown: u8,
+    value: u8,
 }
 
 struct OamScanEntry {
     number: u8, // [0, 40)
     y: u8,
+}
+
+#[derive(Clone, Copy)]
+struct BgPixel {
+    color_index: ColorIndex,
+}
+
+#[derive(Clone, Copy)]
+struct ObjPixel {
+    color_index: ColorIndex,
+    attributes: u8,
+    number: u8, // TODO: probably can be removed since oam scan is ordered by number
+    x: u8,
+}
+
+struct OamBusWord {
+    a: u8,
+    b: u8,
+}
+
+struct OamScan {
+    count: u8, // [0, 10]
+    index: u8, // [0, 40]
 }
 
 struct InitialScx {
@@ -108,7 +180,6 @@ struct Bwf {
     tile_number: u8, // [0, 256)
 
     interrupted_fetch: InterruptedFetch,
-    // (me) TODO!!!
 }
 
 // Window Prefetcher
@@ -150,7 +221,11 @@ impl VramBus {
 
 pub struct OamBus {
     pub oam: Box<[u8; OAM_SIZE as usize]>,
+
+    address: u16,
+
     acquired_by_ppu: bool,
+    acquired_by_dma: bool,
     // (me) TODO!!!
 }
 
@@ -165,6 +240,132 @@ impl OamBus {
 
     fn is_acquired_by_this(&self) -> bool {
         self.acquired_by_ppu
+    }
+
+    fn is_acquired_by_dma(&self) -> bool {
+        self.acquired_by_dma
+    }
+
+    fn read_word_request(&mut self, addr: u16) {
+        // (me) TODO!!!
+
+        /*
+            static_assert(Dev == Device::Ppu);
+
+            set_bit<R<Dev>>(requests);
+
+        #ifndef ENABLE_CGB
+            // If PPU is reading while CPU is accessing OAM, OAM Bug Corruption might happen.
+            // There are several corruption patterns based on the following conditions:
+            // - whether CPU is reading/writing
+            // - the address read/write by CPU
+            // - the address read by PPU
+            //
+            // The following patterns have been tested on a real DMG, but note that
+            // some of them are not deterministic at all even on real hardware.
+
+            const uint8_t oam_addr = addr - Specs::MemoryLayout::OAM::START;
+            const uint8_t row_addr = discard_bits<3>(oam_addr + 4);
+
+            if (oam_addr == 0x00 && mcycle_write.happened) {
+                if (address & 0x04) {
+                    if (address & 0x02) {
+                        if (address & 0x01) {
+                            oam_bug_write_00_7();
+                        } else {
+                            oam_bug_write_00_6();
+                        }
+                    } else {
+                        if (address & 0x01) {
+                            oam_bug_write_00_5();
+                        } else {
+                            oam_bug_write_00_4();
+                        }
+                    }
+                } else {
+                    if (address & 0x02) {
+                        if (address & 0x01) {
+                            oam_bug_write_00_3();
+                        } else {
+                            oam_bug_write_00_2();
+                        }
+                    } else {
+                        oam_bug_write_00_0();
+                    }
+                }
+            } else if (test_bit<R<Device::Cpu>>(requests)) {
+                if (oam_addr == 0x00) {
+                    oam_bug_read_00();
+                } else if (mod<16>(oam_addr) == 12) {
+                    if (oam_addr == 0x9C) {
+                        if (address & 0x04) {
+                            if (address & 0x02) {
+                                oam_bug_read_9c_6();
+                            } else {
+                                oam_bug_read_9c_0_4();
+                            }
+                        } else {
+                            if (address & 0x02) {
+                                oam_bug_read_9c_2();
+                            } else {
+                                oam_bug_read_9c_0_4();
+                            }
+                        }
+                    } else {
+                        oam_bug_read_write(row_addr);
+                    }
+                } else {
+                    oam_bug_read(row_addr);
+                }
+            } else if (test_bit<W<Device::Cpu>>(requests) || test_bit<W<Device::Idu>>(requests)) {
+                if (oam_addr == 0x9C) {
+                    if (test_bit<W<Device::Cpu>>(requests)) {
+                        if (address & 0x04) {
+                            if (address & 0x02) {
+                                oam_bug_write_9c_6();
+                            } else {
+                                oam_bug_write_9c_4();
+                            }
+                        } else {
+                            if (address & 0x02) {
+                                oam_bug_write_9c_2();
+                            } else {
+                                oam_bug_write_9c_0();
+                            }
+                        }
+                    }
+                } else {
+                    oam_bug_write(row_addr);
+                }
+            }
+        #endif
+
+            // PPU does not overwrite the address in the address bus.
+            // i.e. if DMA write is in progress we end up reading from such address instead.
+            // [hacktix/strikethrough]
+            if (!test_bits_any<W<Device::Cpu>, W<Device::Dma>, W<Device::Idu>>(requests)) {
+                address = addr;
+            }
+            */
+
+        // (me) TODO: Actually prevent address from being set by the PPU when in use by another device
+        self.address = addr;
+    }
+
+    fn flush_read_word_request(&mut self) -> OamBusWord {
+        // (me) TODO!!!
+
+        /* static_assert(Dev == Device::Ppu);
+
+        reset_bit<R<Dev>>(requests);*/
+
+        // Discard the last bit: base address for read word is always even.
+        let oam_address: u16 = (self.address - OAM_START) & 0b1111_1111_1111_1110;
+
+        OamBusWord {
+            a: self.oam[oam_address as usize],
+            b: self.oam[(oam_address + 1) as usize],
+        }
     }
 }
 
@@ -190,10 +391,12 @@ pub struct Ppu {
     last_wx: u8,
     last_lcdc: LcdControl,
 
+    pending_write_stat: PendingWrite,
+
     // (me) TODO: Different to DocBoy's FillQueue and Queue, ensure this functions the same.
     // (me) TODO: Also, this is using my generic Pixel rather than BgPixel or ObjPixel.
-    bg_fifo: VecDeque<Pixel>,
-    obj_fifo: VecDeque<Pixel>,
+    bg_fifo: VecDeque<BgPixel>,
+    obj_fifo: VecDeque<ObjPixel>,
 
     oam_entries: [Vec<OamScanEntry>; 168],
 
@@ -204,6 +407,12 @@ pub struct Ppu {
 
     is_glitched_line_0: bool,
     glitched_line_0_hblank_delay: u8, // [0, 2]
+
+    vblank_last_line_stat_mode_hblank_glitch: bool,
+
+    reg_oam: OamBusWord,
+
+    oam_scan: OamScan,
 
     pixel_transfer: PixelTransfer,
 
@@ -220,16 +429,84 @@ pub struct Ppu {
     // Only public for debugging reasons.
     pub vram: VramBus,
     pub oam: OamBus,
-    // Buffer of greyscale pixel values, i.e. what the PPU would output to the LCD.
-    pub lcd_buffer: Vec<u8>,
+    dma_controller: Dma,
+
+    pub lcd: Lcd,
+    pub interrupts: u8,
 
     pub cycles: u64,
 }
 
 impl Ppu {
-    // (me) TODO!!!
     fn exec_tick_selector(&mut self) {
         match &self.tick_selector {
+            TickSelector::OamScanEven => {
+                assert_eq!(self.dots % 2, 0);
+                assert!(self.dots <= 76);
+                assert!(
+                    self.oam.is_acquired_by_this() || self.dots == 76, /* oam bus seems released this cycle */
+                );
+
+                // Flush the read request for the next OAM entry.
+                self.oam_scan_flush_read_request();
+
+                self.dots += 1;
+                if self.dots == 77 {
+                    self.tick_selector = TickSelector::OamScan77;
+                } else {
+                    self.tick_selector = TickSelector::OamScanOdd;
+                }
+            }
+
+            TickSelector::OamScanOdd => {
+                assert_eq!(self.dots % 2, 1);
+                assert!(self.dots <= 76);
+                assert!(self.oam.is_acquired_by_this());
+
+                // Submit a read request to read two bytes from OAM (Y and X) for the next OAM entry.
+                self.oam_scan_read_request();
+
+                if self.dots == 75 {
+                    // On DMG, OAM bus seems to be released (i.e. writes to OAM works normally) just for this cycle
+                    // [mooneye/lcdon_write_timing]
+                    self.oam.release();
+                }
+
+                self.dots += 1;
+
+                self.tick_selector = TickSelector::OamScanEven;
+            }
+
+            TickSelector::OamScan77 => {
+                assert_eq!(self.dots, 77);
+
+                // On DMG, OAM bus is re-acquired this cycle.
+                // (On CGB it remains acquired).
+                // [mooneye/lcdon_write_timing]
+                self.oam.acquire();
+
+                // VRAM bus is acquired one cycle before STAT is updated
+                // [mooneye/lcdon_timing]
+                self.vram.acquire();
+
+                self.dots = 78;
+
+                self.tick_selector = TickSelector::OamScanDone;
+            }
+
+            TickSelector::OamScanDone => {
+                assert!(self.dots >= 78);
+
+                self.dots += 1;
+                if self.dots == 79 {
+                    // STAT Mode is updated to Pixel Transfer one dot earlier it actually comes in.
+                    self.mode = StatMode::PixelTransfer;
+                } else {
+                    assert_eq!(self.dots, 80);
+                    self.enter_pixel_transfer();
+                }
+            }
+
             TickSelector::OamScanAfterTurnOn => {
                 assert!(self.dots < 78);
                 assert!(!self.oam.is_acquired_by_this());
@@ -275,7 +552,11 @@ impl Ppu {
                     // So filling this with junk is not a problem (even for window with WX=0).
                     // (me) TODO: Is this equivalent?
                     /*self.bg_fifo.fill();*/
-                    self.bg_fifo = VecDeque::from([Pixel::default(); 8]);
+                    self.bg_fifo = VecDeque::from(
+                        [BgPixel {
+                            color_index: ColorIndex::from(0),
+                        }; 8],
+                    );
 
                     // Initial SCX is not read after the beginning of Pixel Transfer.
                     // It is read some T-cycles after: around here, after the first BG fetch.
@@ -298,6 +579,40 @@ impl Ppu {
                         self.tick_selector = TickSelector::PixelTransferLx0;
                     }
                 }
+            }
+
+            TickSelector::PixelTransferDiscardLx0 => {
+                assert_eq!(self.lx, 0);
+                assert!(!self.w.activating);
+                assert!(self.pixel_transfer.initial_scx.to_discard < 8);
+                assert!(
+                    self.pixel_transfer.initial_scx.discarded
+                        < self.pixel_transfer.initial_scx.to_discard
+                );
+                assert!(self.oam.is_acquired_by_this());
+                assert!(self.vram.is_acquired_by_this());
+
+                self.handle_pending_bg_fifo_fill();
+
+                // The first SCX % 8 of a background/window tile are simply discarded.
+                // Note that LX is not incremented in this case: this lets the OBJ align with the BG.
+                if self.is_bg_fifo_ready_to_be_popped() {
+                    self.bg_fifo.pop_front();
+
+                    self.pixel_transfer.initial_scx.discarded += 1;
+                    if self.pixel_transfer.initial_scx.discarded
+                        == self.pixel_transfer.initial_scx.to_discard
+                    {
+                        // All the SCX % 8 pixels have been discarded.
+                        self.tick_selector = TickSelector::PixelTransferLx0;
+                    }
+                }
+
+                self.tick_fetcher();
+
+                self.handle_pixel_slice_fetcher_push();
+
+                self.dots += 1;
             }
 
             TickSelector::PixelTransferLx0 => {
@@ -376,7 +691,7 @@ impl Ppu {
                     };
 
                     if !self.obj_fifo.is_empty() {
-                        let obj_pixel = self.obj_fifo.pop_front();
+                        let obj_pixel = self.obj_fifo.pop_front().unwrap();
 
                         // Take OBJ pixel instead of the BG pixel only if all are satisfied:
                         // - LCDC.OBJ_ENABLE is 1
@@ -385,19 +700,23 @@ impl Ppu {
                         //   > the BG color is 0
                         //   > LCDC.BG_WIN_ENABLE is disabled
                         //   > BG_OVER_OBJ is disabled [and BG priority is disabled as well, in CGB mode]
-                        // (me) TODO: Actually implement this.
-                        /*const bool show_obj =
-                        lcdc_.obj_enable && is_obj_opaque(obj_pixel.color_index) &&
-                        (!lcdc_.bg_win_enable || bg_pixel.color_index == 0 ||
-                         (
-                             !test_bit<Specs::Bits::OAM::Attributes::BG_OVER_OBJ>(obj_pixel.attributes)));
+                        let show_obj = lcdc_.obj_enabled()
+                            && is_obj_opaque(obj_pixel.color_index.into_bits())
+                            && (!lcdc_.bg_and_window_enabled()
+                                || bg_pixel.color_index.into_bits() == 0
+                                || (!Attributes::from_bits(obj_pixel.attributes).priority()));
 
-                        if (show_obj) {
+                        if show_obj {
                             // Resolve OBJ color against palette.
-                            color = resolve_color(obj_pixel.color_index,
-                                                  test_bit<Specs::Bits::OAM::Attributes::DMG_PALETTE>(obj_pixel.attributes) ? obp1
-                                                                                                                            : obp0);
-                        }*/
+                            color = Self::resolve_color(
+                                obj_pixel.color_index.into_bits(),
+                                if Attributes::from_bits(obj_pixel.attributes).palette() {
+                                    self.registers.obp1.into_bits()
+                                } else {
+                                    self.registers.obp0.into_bits()
+                                },
+                            );
+                        }
                     }
 
                     if color == NO_COLOR {
@@ -407,18 +726,16 @@ impl Ppu {
                         // Verified: it does not happen in CGB in DMG Mode.
                         // [mealybug/m3_bgp_change]
                         let bgp_: u8 = u8::from(self.registers.bgp) | u8::from(self.last_bgp);
-                        // (me) TODO!!!
-                        /*color = if lcdc_.bg_and_window_enabled() {
-                            resolve_color(bg_pixel.color_index(), bgp_)
+                        color = if lcdc_.bg_and_window_enabled() {
+                            Self::resolve_color(bg_pixel.color_index.into_bits(), bgp_)
                         } else {
                             0
-                        };*/
+                        };
                     }
 
-                    // (me) TODO!!!
-                    /*ASSERT(color < NUMBER_OF_COLORS);
+                    assert!(color < NUMBER_OF_COLORS);
 
-                    lcd.push_pixel(color);*/
+                    self.lcd.push_pixel(color);
 
                     inc_lx = true;
 
@@ -466,11 +783,306 @@ impl Ppu {
                 self.tick_selector = TickSelector::Hblank453;
             }
 
-            unimplemented => println!("Tick selector: {unimplemented:?}"),
+            TickSelector::Hblank453 => {
+                assert_eq!(self.dots, 453);
+
+                // On DMG, OAM bus is acquired here.
+                self.oam.acquire();
+
+                self.reset_oam_scan_entries();
+
+                // It seems that the first OAM entry is read here, at dot 453, before the beginning of OAM Scan.
+                self.oam_scan_read_request();
+
+                // LYC_EQ_LY IRQ is disabled for dot 453.
+                assert!(self.enable_lyc_eq_ly_irq);
+                self.enable_lyc_eq_ly_irq = false;
+
+                self.end_increase_ly();
+
+                self.dots = 454;
+
+                self.tick_selector = TickSelector::Hblank454;
+            }
+
+            TickSelector::Hblank454 => {
+                assert_eq!(self.dots, 454);
+
+                // Flush the read request for the first OAM entry.
+                self.oam_scan_flush_read_request();
+
+                // Enable LYC_EQ_LY IRQ again.
+                assert!(!self.enable_lyc_eq_ly_irq);
+                self.enable_lyc_eq_ly_irq = true;
+
+                self.dots = 455;
+
+                self.tick_selector = TickSelector::Hblank455;
+
+                // STAT Mode is updated to OAM one dot earlier it actually comes in.
+                self.mode = StatMode::OamScan;
+            }
+
+            TickSelector::Hblank455 => {
+                assert_eq!(self.dots, 455);
+
+                self.oam_scan_read_request();
+
+                self.dots = 0;
+
+                self.enter_oam_scan();
+            }
+
+            TickSelector::HblankLastLine => {
+                assert_eq!(self.lx, 168);
+                assert_eq!(self.registers.ly, 143);
+
+                self.dots += 1;
+                if self.dots == 453 {
+                    // Eventually raise OAM interrupt
+
+                    // It seems that last_stat_irq is not reset by this attempt to raise an interrupt.
+                    // (e.g. even if LY=LYC, LYC_EQ_LY STAT interrupt does not happen for the next line).
+                    // TODO: investigate further: seems strange.
+                    self.update_stat_irq_for_oam_mode_do_not_clear_last_stat_irq();
+
+                    self.begin_increase_ly();
+
+                    self.tick_selector = TickSelector::HblankLastLine453;
+                }
+            }
+
+            TickSelector::HblankLastLine453 => {
+                assert_eq!(self.dots, 453);
+
+                // LYC_EQ_LY IRQ is disabled for dot 453.
+                assert!(self.enable_lyc_eq_ly_irq);
+                self.enable_lyc_eq_ly_irq = false;
+
+                self.end_increase_ly();
+
+                self.dots = 454;
+
+                self.tick_selector = TickSelector::HblankLastLine454;
+            }
+
+            TickSelector::HblankLastLine454 => {
+                assert_eq!(self.dots, 454);
+
+                // Enable LYC_EQ_LY IRQ again.
+                assert!(!self.enable_lyc_eq_ly_irq);
+                self.enable_lyc_eq_ly_irq = true;
+
+                self.dots = 455;
+
+                self.mode = StatMode::VBlank;
+
+                self.tick_selector = TickSelector::HblankLastLine455;
+            }
+
+            TickSelector::HblankLastLine455 => {
+                assert_eq!(self.dots, 455);
+
+                self.dots = 0;
+
+                self.enter_vblank();
+            }
+
+            TickSelector::HblankFirstLineAfterTurnOn => {
+                assert!(self.is_glitched_line_0);
+                assert_matches!(self.mode, StatMode::PixelTransfer);
+                assert_eq!(self.registers.ly, 0);
+
+                self.dots += 1;
+                self.glitched_line_0_hblank_delay += 1;
+
+                if self.glitched_line_0_hblank_delay == 1 {
+                    // VRAM and OAM bus are released 1 dot before mode is updated.
+                    self.vram.release();
+                    self.oam.release();
+                } else if self.glitched_line_0_hblank_delay == 2 {
+                    // STAT is updated to HBlank mode 2 dots later the first line PPU is turned on.
+                    self.mode = StatMode::HBlank;
+
+                    // TODO: is HDMA resume done here?
+
+                    self.tick_selector = TickSelector::Hblank;
+
+                    // At the moment this flag is not necessary for anything else: reset this.
+                    self.is_glitched_line_0 = false;
+                }
+            }
+
+            TickSelector::Vblank => {
+                assert!(self.registers.ly >= 144 && self.registers.ly < 154);
+
+                self.dots += 1;
+                if self.dots == 453 {
+                    self.begin_increase_ly();
+
+                    self.tick_selector = TickSelector::Vblank453;
+                }
+            }
+
+            TickSelector::Vblank453 => {
+                assert!(self.registers.ly >= 144 && self.registers.ly < 154);
+                assert_eq!(self.dots, 453);
+
+                self.dots = 454;
+
+                self.end_increase_ly();
+
+                // LYC_EQ_LY IRQ is disabled for dot 454.
+                assert!(self.enable_lyc_eq_ly_irq);
+                self.enable_lyc_eq_ly_irq = false;
+
+                self.tick_selector = TickSelector::Vblank454;
+            }
+
+            TickSelector::Vblank454 => {
+                assert!(self.registers.ly >= 144 && self.registers.ly < 154);
+                assert_eq!(self.dots, 454);
+
+                self.dots = 455;
+
+                // Enable LYC_EQ_LY IRQ again.
+                assert!(!self.enable_lyc_eq_ly_irq);
+                self.enable_lyc_eq_ly_irq = true;
+
+                self.tick_selector = TickSelector::Vblank455;
+            }
+
+            TickSelector::Vblank455 => {
+                assert!(self.registers.ly >= 144 && self.registers.ly < 154);
+                assert_eq!(self.dots, 455);
+
+                self.dots = 0;
+
+                self.tick_selector = if self.registers.ly == 153 {
+                    TickSelector::VblankLastLine
+                } else {
+                    TickSelector::Vblank
+                };
+            }
+
+            TickSelector::VblankLastLine => {
+                assert_eq!(self.registers.ly, 153);
+
+                self.dots += 1;
+                if self.dots == 2 {
+                    // on DMG, LY is reset to 0 here
+                    self.registers.ly = 0;
+
+                    self.tick_selector = TickSelector::VblankLastLine2;
+                }
+            }
+
+            TickSelector::VblankLastLine2 => {
+                assert_eq!(self.dots, 2);
+
+                self.dots = 3;
+
+                // LYC_EQ_LY IRQ is disabled for dot 2 through 6.
+                assert!(self.enable_lyc_eq_ly_irq);
+                self.enable_lyc_eq_ly_irq = false;
+
+                self.tick_selector = TickSelector::VblankLastLine3;
+            }
+
+            TickSelector::VblankLastLine3 => {
+                assert_eq!(self.dots, 3);
+
+                self.dots = 4;
+
+                self.tick_selector = TickSelector::VblankLastLine4;
+            }
+
+            TickSelector::VblankLastLine4 => {
+                assert_eq!(self.registers.ly, 0);
+                assert!(self.dots >= 4);
+
+                self.dots += 1;
+                if self.dots == 7 {
+                    // Enable LYC_EQ_LY IRQ again.
+                    assert!(!self.enable_lyc_eq_ly_irq);
+                    self.enable_lyc_eq_ly_irq = true;
+
+                    self.tick_selector = TickSelector::VblankLastLine7;
+                }
+            }
+
+            TickSelector::VblankLastLine7 => {
+                assert_eq!(self.registers.ly, 0);
+                assert!(self.dots >= 7);
+
+                self.dots += 1;
+                if self.dots == 453 {
+                    self.tick_selector = TickSelector::VblankLastLine453;
+                }
+            }
+
+            TickSelector::VblankLastLine453 => {
+                assert_eq!(self.registers.ly, 0);
+                assert_eq!(self.dots, 453);
+
+                // OAM bus is acquired here.
+                self.oam.acquire();
+
+                self.reset_oam_scan_entries();
+
+                // It seems that the first OAM entry is read here, at dot 453, before the beginning of OAM Scan.
+                self.oam_scan_read_request();
+
+                // On DMG, reading STAT the last few cycles of VBlank yields mode HBlank.
+                // Nevertheless, this mode change does not cause a STAT interrupt for HBlank mode.
+                // Verified: it happens only in DMG, not in CGB DMG mode.
+                self.vblank_last_line_stat_mode_hblank_glitch = true;
+
+                // I guess "internal" mode is changed to OAM Scan
+                self.mode = StatMode::OamScan;
+
+                self.dots = 454;
+
+                self.tick_selector = TickSelector::VblankLastLine454;
+            }
+
+            TickSelector::VblankLastLine454 => {
+                assert_eq!(self.registers.ly, 0);
+                assert_eq!(self.dots, 454);
+
+                // Flush the read request for the first OAM entry.
+                self.oam_scan_flush_read_request();
+
+                self.dots = 455;
+
+                self.tick_selector = TickSelector::VblankLastLine455;
+            }
+
+            TickSelector::VblankLastLine455 => {
+                assert_eq!(self.registers.ly, 0);
+                assert_eq!(self.dots, 455);
+
+                self.oam_scan_read_request();
+
+                self.dots = 0;
+
+                self.enter_new_frame();
+            }
+
+            unimplemented => unimplemented!("Tick selector: {unimplemented:?}"),
         }
     }
 
     // ------- PPU states helpers ---------
+
+    fn enter_oam_scan(&mut self) {
+        assert_matches!(self.mode, StatMode::OamScan);
+
+        self.tick_selector = TickSelector::OamScanEven;
+
+        assert!(!self.vram.is_acquired_by_this());
+        assert!(self.oam.is_acquired_by_this());
+    }
 
     fn enter_pixel_transfer(&mut self) {
         assert_eq!(self.mode, StatMode::PixelTransfer);
@@ -600,7 +1212,52 @@ impl Ppu {
         }
     }
 
-    pub fn tick(&mut self) {
+    fn enter_vblank(&mut self) {
+        /*#ifdef ENABLE_DEBUGGER
+            timings.hblank = 456 - timings.pixel_transfer;
+        #endif*/
+
+        self.tick_selector = TickSelector::Vblank;
+
+        // It seems that the VBlank mode timing is different between DMG and CGB.
+        // In CGB, VBlank mode is set 1 dot later.
+        // TODO: verify if this delay exists also in DMG mode.
+        assert_matches!(self.mode, StatMode::VBlank);
+
+        // (me) TODO: Implement DocBoy's interrupt raising.
+        // Raise the VBlank interrupt.
+        self.interrupts |= 0b0000_0001;
+
+        assert!(!self.vram.is_acquired_by_this());
+        assert!(!self.oam.is_acquired_by_this());
+    }
+
+    fn enter_new_frame(&mut self) {
+        // Reset window line counter
+        // (reset to 255 so that it will go to 0 at the first window trigger).
+        self.w.wly = u8::MAX;
+
+        // Reset window activation state
+        self.w.active_for_frame = false;
+
+        // End of HBlank mode glitch
+        self.vblank_last_line_stat_mode_hblank_glitch = false;
+
+        // We should already be in OAM Scan mode at this point
+        assert_matches!(self.mode, StatMode::OamScan);
+
+        self.enter_oam_scan();
+
+        // Eventually raise OAM interrupt
+        self.update_stat_irq_for_oam_mode();
+
+        self.lcd.new_frame();
+    }
+
+    pub fn tick(&mut self, interrupt_flags: &mut u8) {
+        // (me) TODO: Figure out a more idiomatic way to do this
+        self.interrupts = *interrupt_flags;
+
         // Do nothing if PPU is off
         if self.registers.lcdc.enabled() {
             // Tick PPU by one dot
@@ -625,6 +1282,11 @@ impl Ppu {
             // [mealybug/m3_bgp_change]
             // Verified: CGB is not affected.
             self.last_bgp = self.registers.bgp;
+
+            // It seems that there is 1 T-cycle delay between WX and the WX value the PPU sees.
+            // Therefore, we store the last WX here and we use it for the next T-cycle.
+            // [mealybug/m3_wx_5_change]
+            self.last_wx = self.registers.wx;
 
             // On DMG, this is needed for:
             // 1) LCDC.WIN_ENABLE, because it seems that the t-cycle window is turned on
@@ -661,6 +1323,9 @@ impl Ppu {
 
             assert!(self.dots < 456);
         }
+
+        // (me) TODO: Figure out a more idiomatic way to do this
+        *interrupt_flags = self.interrupts;
     }
 
     // ------- PPU helpers -------
@@ -730,15 +1395,79 @@ impl Ppu {
     }
 
     fn raise_stat_irq(&mut self) {
-        // (me) TODO!!!
+        // STAT interrupt request is checked every dot (not only during modes or lines transitions).
+        // OAM Stat interrupt seems to be an exception to this rule:
+        // it is raised only as a consequence of a transition of mode, not always
+        // (e.g. manually writing STAT's OAM interrupt flag while in OAM does not raise a request).
+        // Note that the interrupt request is done only on raising edge
+        // [mooneye/stat_irq_blocking, mooneye/stat_lyc_onoff].
+        let lyc_eq_ly = self.is_lyc_eq_ly();
+
+        if self.pending_stat_irq {
+            // Actually raise STAT interrupt.
+
+            // (me) TODO: Implement DocBoy's interrupt raising.
+            // Raise the STAT interrupt.
+            self.interrupts |= 0b0000_0010;
+            self.pending_stat_irq = false;
+        } else {
+            let lyc_eq_ly_irq = self.registers.stat.lyc_int_select() && lyc_eq_ly;
+
+            let hblank_irq =
+                self.registers.stat.mode0_int_select() && matches!(self.mode, StatMode::HBlank);
+
+            // In DMG (but not in CGB DMG mode) VBlank interrupt is raised either with VBLANK or OAM STAT's flag set.
+            let vblank_irq = (self.registers.stat.mode1_int_select()
+                || self.registers.stat.mode2_int_select())
+                && matches!(self.mode, StatMode::VBlank);
+
+            // Eventually schedule raise of STAT interrupt.
+            self.update_stat_irq(lyc_eq_ly_irq || hblank_irq || vblank_irq);
+        }
+
+        // Update STAT's LYC=LY Flag according to the current comparison
+        self.registers.stat.set_coincidence(lyc_eq_ly);
     }
 
     fn tick_pending_write(&mut self) {
-        // (me) TODO!!!
+        // On DMG, STAT write takes 1 T-Cycle to have effect.
+        if self.pending_write_stat.countdown > 0 {
+            assert_eq!(self.pending_write_stat.countdown, 1);
+            self.pending_write_stat.countdown = 0;
+            self.write_stat_real(self.pending_write_stat.value);
+        }
     }
 
     fn tick_stat(&mut self) {
-        // (me) TODO!!!
+        // Usually, reading from STAT yields the correct "internal" PPU mode.
+        // There are a few exceptions, though:
+        // 1) For the first line after PPU is turned off, STAT's mode appears as HBlank during OAM Scan.
+        // 2) During DMA transfer, STAT's mode appears as HBlank during OAM Scan.
+        // 3) On DMG, during the transition between VBlank and OAM Scan, STAT's mode appears as HBlank.
+        // Note that the "internal" PPU mode remains the same (e.g. STAT interrupt does not take into account this quirk).
+        let force_hblank_mode = matches!(self.mode, StatMode::OamScan)
+            && (self.is_glitched_line_0
+                || self.dma_controller.is_active()
+                || self.vblank_last_line_stat_mode_hblank_glitch);
+
+        self.registers.stat.set_mode(if force_hblank_mode {
+            StatMode::HBlank
+        } else {
+            self.mode
+        });
+
+        // The difference between stat_mode and stat.mode is subtle:
+        // * stat.mode contains the "unglitched" STAT mode (as seen by HDMA, for example).
+        // * stat_mode contains the mode that is read by reading STAT (FF41).
+        // These two are always the same, except on CGB double speed mode,
+        // where HBlank seems to take 1 extra T-Cycle to be visible through STAT's read.
+    }
+
+    fn update_stat_irq(&mut self, irq: bool) {
+        // Raise STAT interrupt request only on rising edge.
+        // It seems that STAT interrupt is triggered with a delay of 1 T-Cycle.
+        self.pending_stat_irq = !self.last_stat_irq & irq;
+        self.last_stat_irq = irq;
     }
 
     fn update_stat_irq_for_oam_mode(&mut self) {
@@ -753,7 +1482,7 @@ impl Ppu {
             self.registers.stat.lyc_int_select() && (self.last_lyc == self.last_ly + 1);
         let irq = self.registers.stat.mode2_int_select() || lyc_eq_ly_irq;
 
-        self.pending_stat_irq = self.last_stat_irq < irq;
+        self.pending_stat_irq = !self.last_stat_irq & irq;
 
         // Actually, from the tests it seems that the only case in which the STAT IRQ is reset
         // (and consequently there's an opportunity to trigger an interrupt on raising edge)
@@ -764,8 +1493,38 @@ impl Ppu {
         }
     }
 
+    fn update_stat_irq_for_oam_mode_do_not_clear_last_stat_irq(&mut self) {
+        assert!(self.enable_lyc_eq_ly_irq);
+        assert_eq!(self.last_ly, self.registers.ly);
+
+        let lyc_eq_ly_irq = self.registers.stat.coincidence() && (self.last_lyc == self.last_ly);
+        let irq = self.registers.stat.mode2_int_select() || lyc_eq_ly_irq;
+        self.pending_stat_irq = !self.last_stat_irq & irq;
+    }
+
     fn begin_increase_ly(&self) {
         assert!(self.registers.ly < 153);
+    }
+
+    fn end_increase_ly(&mut self) {
+        self.registers.ly += 1;
+    }
+
+    fn write_stat_real(&mut self, value: u8) {
+        let new_stat = LcdStatus::from_bits(value);
+
+        self.registers
+            .stat
+            .set_lyc_int_select(new_stat.lyc_int_select());
+        self.registers
+            .stat
+            .set_mode2_int_select(new_stat.mode2_int_select());
+        self.registers
+            .stat
+            .set_mode1_int_select(new_stat.mode1_int_select());
+        self.registers
+            .stat
+            .set_mode0_int_select(new_stat.mode0_int_select());
     }
 
     fn tick_window(&mut self) {
@@ -801,64 +1560,264 @@ impl Ppu {
                 self.bg_prefetcher_get_tile_0();
             }
 
-            FetcherTickSelector::BgPrefetcherGetTile1 => {
-                assert!(!self.is_fetching_sprite);
-                self.fetcher_tick_selector =
-                    FetcherTickSelector::BgPixelSliceFetcherGetTileDataLow0;
-            }
+            FetcherTickSelector::BgPrefetcherGetTile1 => self.bg_prefetcher_get_tile_1(),
 
             FetcherTickSelector::BgPixelSliceFetcherGetTileDataLow0 => {
-                assert!(!self.is_fetching_sprite);
-
-                // Note that fetcher determinate the tile data address to read both in
-                // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
-                // Therefore, changes to SCY or BG_WIN_TILE_DATA during these phases may
-                // have bitplane desync effects
-                // (e.g. read the low byte from a tile and the high byte from a different one).
-                // [mealybug/m3_scy_change, mealybug/m3_lcdc_tile_sel_change]
-                self.setup_bg_pixel_slice_fetcher_tile_data_address();
-
-                // Read tile data from VRAM.
-                {
-                    self.read_bgwin_tile_data_low();
-                }
-
-                self.fetcher_tick_selector =
-                    FetcherTickSelector::BgPixelSliceFetcherGetTileDataLow1;
+                self.bg_pixel_slice_fetcher_get_tile_data_low_0();
             }
 
             FetcherTickSelector::BgPixelSliceFetcherGetTileDataLow1 => {
-                assert!(!self.is_fetching_sprite);
-
-                self.fetcher_tick_selector =
-                    FetcherTickSelector::BgPixelSliceFetcherGetTileDataHigh0;
+                self.bg_pixel_slice_fetcher_get_tile_data_low_1();
             }
 
             FetcherTickSelector::BgPixelSliceFetcherGetTileDataHigh0 => {
-                assert!(!self.is_fetching_sprite);
-
-                // Note that fetcher determinate the tile data address to read both in
-                // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
-                // Therefore, changes to SCY or BG_WIN_TILE_DATA during these phases may
-                // have bitplane desync effects
-                // (e.g. read the low byte from a tile and the high byte from a different one).
-                // [mealybug/m3_scy_change, mealybug/m3_lcdc_tile_sel_change]
-                self.setup_bg_pixel_slice_fetcher_tile_data_address();
-
-                {
-                    // Read tile data from VRAM.
-                    self.read_bgwin_tile_data_high();
-                }
-
-                self.fetcher_tick_selector =
-                    FetcherTickSelector::BgPixelSliceFetcherGetTileDataHigh1;
+                self.bg_pixel_slice_fetcher_get_tile_data_high_0();
             }
 
             FetcherTickSelector::BgPixelSliceFetcherGetTileDataHigh1 => {
                 self.bgwin_pixel_slice_fetcher_get_tile_data_high_1();
             }
 
-            selector => println!("Fetcher: {selector:?}"),
+            FetcherTickSelector::WinPrefetcherGetTile1 => self.win_prefetcher_get_tile_1(),
+
+            FetcherTickSelector::WinPixelSliceFetcherGetTileDataLow0 => {
+                assert!(!self.is_fetching_sprite);
+
+                // If the window is turned off, the fetcher switches back to the BG fetcher.
+                if !self.registers.lcdc.window_enabled() {
+                    self.bg_pixel_slice_fetcher_get_tile_data_low_0();
+                    return;
+                }
+
+                // Note that fetcher determinate the tile data address to read both in
+                // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
+                // Therefore, changes to (WY or?) BG_WIN_TILE_DATA during these phases may
+                // have bitplane desync effects
+                // (e.g. read the low byte from a tile and the high byte from a different one).
+                // [mealybug/m3_lcdc_tile_sel_win_change]
+                self.setup_win_pixel_slice_fetcher_tile_data_address();
+
+                {
+                    // Read tile data from VRAM (standard case).
+                    self.read_bgwin_tile_data_low();
+                }
+
+                self.fetcher_tick_selector =
+                    FetcherTickSelector::WinPixelSliceFetcherGetTileDataLow1;
+            }
+
+            FetcherTickSelector::WinPixelSliceFetcherGetTileDataLow1 => {
+                assert!(!self.is_fetching_sprite);
+
+                // If the window is turned off, the fetcher switches back to the BG fetcher.
+                if !self.registers.lcdc.window_enabled() {
+                    self.bg_pixel_slice_fetcher_get_tile_data_low_1();
+                    return;
+                }
+
+                self.fetcher_tick_selector =
+                    FetcherTickSelector::WinPixelSliceFetcherGetTileDataHigh0;
+            }
+
+            FetcherTickSelector::WinPixelSliceFetcherGetTileDataHigh0 => {
+                assert!(!self.is_fetching_sprite);
+
+                // If the window is turned off, the fetcher switches back to the BG fetcher.
+                if !self.registers.lcdc.window_enabled() {
+                    self.bg_pixel_slice_fetcher_get_tile_data_high_0();
+                    return;
+                }
+
+                // Note that fetcher determinate the tile data address to read both in
+                // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
+                // Therefore, changes to (WY or?) BG_WIN_TILE_DATA during these phases may
+                // have bitplane desync effects
+                // (e.g. read the low byte from a tile and the high byte from a different one).
+                // [mealybug/m3_lcdc_tile_sel_win_change]
+                self.setup_win_pixel_slice_fetcher_tile_data_address();
+
+                {
+                    // Read tile data from VRAM (standard case).
+                    self.read_bgwin_tile_data_high();
+                }
+
+                self.fetcher_tick_selector =
+                    FetcherTickSelector::WinPixelSliceFetcherGetTileDataHigh1;
+            }
+
+            FetcherTickSelector::WinPixelSliceFetcherGetTileDataHigh1 => {
+                self.bgwin_pixel_slice_fetcher_get_tile_data_high_1();
+            }
+
+            FetcherTickSelector::ObjPrefetcherGetTile0 => self.obj_prefetcher_get_tile_0(),
+
+            FetcherTickSelector::ObjPrefetcherGetTile1 => {
+                assert!(self.is_fetching_sprite);
+
+                // TODO: figure out exact timing of read request and read flush for obj prefetcher.
+                self.reg_oam = self.oam.flush_read_word_request();
+
+                self.of.tile_number = self.reg_oam.a;
+                self.of.attributes = self.reg_oam.b;
+
+                {
+                    // The lower nibble of attributes is used only in CGB mode.
+                    self.of.attributes &= 0xF0;
+                }
+
+                self.fetcher_tick_selector =
+                    FetcherTickSelector::ObjPixelSliceFetcherGetTileDataLow0;
+            }
+
+            FetcherTickSelector::ObjPixelSliceFetcherGetTileDataLow0 => {
+                assert!(self.is_fetching_sprite);
+                assert!(!self.bg_fifo.is_empty());
+
+                self.fetcher_tick_selector =
+                    FetcherTickSelector::ObjPixelSliceFetcherGetTileDataLow1;
+            }
+
+            FetcherTickSelector::ObjPixelSliceFetcherGetTileDataLow1 => {
+                assert!(self.is_fetching_sprite);
+                assert!(!self.bg_fifo.is_empty());
+
+                // Note that fetcher determinate the tile data address to read both in
+                // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
+                // Therefore, changes to OBJ_SIZE during these phases may have bitplane
+                // desync effects.
+                // (e.g. read the low byte from a tile and the high byte from a different one).
+                // [mealybug/m3_lcdc_obj_size_change, mealybug/m3_lcdc_obj_size_change_scx]
+                self.setup_obj_pixel_slice_fetcher_tile_data_address();
+
+                // Read tile data from VRAM.
+                self.read_obj_tile_data_low();
+
+                self.fetcher_tick_selector =
+                    FetcherTickSelector::ObjPixelSliceFetcherGetTileDataHigh0;
+            }
+
+            FetcherTickSelector::ObjPixelSliceFetcherGetTileDataHigh0 => {
+                assert!(self.is_fetching_sprite);
+                assert!(!self.bg_fifo.is_empty());
+
+                self.fetcher_tick_selector =
+                    FetcherTickSelector::ObjPixelSliceFetcherGetTileDataHigh1AndMergeWithObjFifo;
+            }
+
+            FetcherTickSelector::ObjPixelSliceFetcherGetTileDataHigh1AndMergeWithObjFifo => {
+                assert!(self.is_fetching_sprite);
+                assert!(!self.bg_fifo.is_empty());
+
+                // Note that fetcher determinate the tile data address to read both in
+                // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
+                // Therefore, changes to OBJ_SIZE during these phases may have bitplane
+                // desync effects.
+                // (e.g. read the low byte from a tile and the high byte from a different one).
+                // [mealybug/m3_lcdc_obj_size_change, mealybug/m3_lcdc_obj_size_change_scx]
+                self.setup_obj_pixel_slice_fetcher_tile_data_address();
+
+                // Read tile data from VRAM.
+                self.read_obj_tile_data_high();
+
+                // (me) TODO: use a struct for attributes so I can get the X_FLIP easier.
+                let obj_pixels_colors: Vec<ColorIndex> = if self.of.attributes & 0b0010_0000 > 0 {
+                    (0..8)
+                        .map(|nth_bit| {
+                            ColorIndex::new()
+                                .with_low((self.psf.tile_data_low >> nth_bit) & 1 == 1)
+                                .with_high((self.psf.tile_data_high >> nth_bit) & 1 == 1)
+                        })
+                        .collect()
+                } else {
+                    (0..8)
+                        .rev()
+                        .map(|nth_bit| {
+                            ColorIndex::new()
+                                .with_low((self.psf.tile_data_low >> nth_bit) & 1 == 1)
+                                .with_high((self.psf.tile_data_high >> nth_bit) & 1 == 1)
+                        })
+                        .collect()
+                };
+
+                let obj_pixels: Vec<ObjPixel> = obj_pixels_colors
+                    .iter()
+                    .map(|&color_index| ObjPixel {
+                        color_index,
+                        attributes: self.of.attributes,
+                        number: self.of.entry.number,
+                        x: self.lx,
+                    })
+                    .collect();
+
+                // Handle sprite-to-sprite conflicts by merging the new obj pixels with
+                // the pixels already in the obj fifo
+                // "The smaller the X coordinate, the higher the priority."
+                // "When X coordinates are identical, the object located first in OAM has higher priority."
+
+                let obj_fifo_size = self.obj_fifo.len();
+                let mut i = 0;
+
+                // Handle conflict between the new and the old obj pixels
+                while i < obj_fifo_size {
+                    let fifo_obj_pixel = self.obj_fifo[i];
+                    let obj_pixel = obj_pixels[i];
+
+                    assert!(obj_pixel.x >= fifo_obj_pixel.x);
+
+                    // Overwrite pixel in fifo with pixel in sprite if:
+                    // 1. Pixel in sprite is opaque and pixel in fifo is transparent
+                    // 2. If both pixels are opaque, the rule depend on the operating mode:
+                    //    DMG, or in CGB if OPRI priority bit is 1 (i.e. DMG mode):
+                    //      > sprite pixel has lower x coordinate, or, if x are identical, it is located in OAM first
+                    //    CGB
+                    //      > sprite pixel is located in OAM first
+                    // Note: changes to OPRI out of boot rom has no effect: therefore we use the cached obj_priority_mode,
+                    // that is the priority mode that was set when boot rom got locked.
+                    let overwrite_obj_pixel = (is_obj_opaque(obj_pixel.color_index.into_bits())
+                        && !is_obj_opaque(fifo_obj_pixel.color_index.into_bits()))
+                        || ((is_obj_opaque(obj_pixel.color_index.into_bits())
+                            && is_obj_opaque(fifo_obj_pixel.color_index.into_bits()))
+                            && (obj_pixel.x == fifo_obj_pixel.x
+                                && obj_pixel.number < fifo_obj_pixel.number));
+
+                    if overwrite_obj_pixel {
+                        self.obj_fifo[i] = obj_pixel;
+                    }
+
+                    i += 1;
+                }
+
+                // Push the remaining obj pixels
+                while i < 8 {
+                    self.obj_fifo.push_back(obj_pixels[i]);
+                    i += 1;
+                }
+
+                assert_eq!(self.obj_fifo.len(), 8);
+
+                if self.is_obj_ready_to_be_fetched() {
+                    // Still oam entries hit to be served for this x: set up the fetcher
+                    // for another obj fetch
+                    self.of.entry = self.oam_entries[self.lx as usize].pop().unwrap(); // (me) TODO: Is this the same?
+                    self.fetcher_tick_selector = FetcherTickSelector::ObjPrefetcherGetTile0;
+                } else {
+                    // No more oam entries to serve for this x: set up to fetcher with
+                    // the cached tile data that has been interrupted by this obj fetch.
+                    if self.bwf.interrupted_fetch.has_data {
+                        self.restore_bg_win_fetch();
+                    }
+
+                    // Not fetching sprite anymore.
+                    // Implicitly allow pixel slice fetcher to push to bg fifo as well.
+                    self.is_fetching_sprite = false;
+
+                    self.fetcher_tick_selector = FetcherTickSelector::PixelSliceFetcherIdle;
+                }
+            }
+
+            FetcherTickSelector::PixelSliceFetcherIdle => {} // Nop.
+
+            selector => unimplemented!("Fetcher: {selector:?}"),
         }
     }
 
@@ -881,6 +1840,11 @@ impl Ppu {
         self.bwf.interrupted_fetch.has_data = false;
         self.wf.tilemap_x = 0;
         self.fetcher_tick_selector = FetcherTickSelector::BgWinPrefetcherGetTile0;
+    }
+
+    fn resolve_color(color_index: u8, palette: u8) -> u8 {
+        assert!(color_index < NUMBER_OF_COLOR_INDEXES);
+        (palette >> (BITS_PER_PIXEL * color_index)) & 0b0000_0011
     }
 
     fn increase_lx(&mut self) {
@@ -919,15 +1883,12 @@ impl Ppu {
     fn fill_bg_fifo(&mut self) {
         // (me) TODO: is this equivalent?
         /*bg_fifo.fill(&TILE_ROW_DATA_TO_ROW_PIXELS[concat(psf.tile_data_high, psf.tile_data_low)]);*/
-        for nth_bit in 0..8 {
-            let pixel = Pixel::new()
-                .with_color_index(
-                    ColorIndex::new()
-                        .with_low((self.psf.tile_data_low >> nth_bit) & 1 == 1)
-                        .with_high((self.psf.tile_data_high >> nth_bit) & 1 == 1),
-                )
-                .with_palette(PaletteSelect::Bgp)
-                .with_priority(false);
+        for nth_bit in (0..8).rev() {
+            let pixel = BgPixel {
+                color_index: ColorIndex::new()
+                    .with_low((self.psf.tile_data_low >> nth_bit) & 1 == 1)
+                    .with_high((self.psf.tile_data_high >> nth_bit) & 1 == 1),
+            };
 
             self.bg_fifo.push_back(pixel);
         }
@@ -965,7 +1926,9 @@ impl Ppu {
                 // happen only if we are fetching a window tile right now.
                 if self.w.active_for_frame && self.lx == self.registers.wx && !self.w.just_activated
                 {
-                    self.bg_fifo.push_back(Pixel::new());
+                    self.bg_fifo.push_back(BgPixel {
+                        color_index: ColorIndex::from(0),
+                    });
                     return;
                 }
 
@@ -1076,13 +2039,93 @@ impl Ppu {
         self.w.activating = true;
 
         // Increase the window line counter.
-        self.w.wly += 1;
+        self.w.wly = self.w.wly.wrapping_add(1);
 
         // Do not allow pixel slice fetcher to push to bg fifo.
         self.disable_pixel_slice_fetcher_push();
 
         // The next fetcher tick is skipped.
         self.fetcher_tick_selector = FetcherTickSelector::PixelSliceFetcherIdle;
+    }
+
+    fn reset_oam_scan_entries(&mut self) {
+        /*ASSERT_CODE({
+                for (uint32_t i = 0; i < array_size(oam_entries); i++) {
+                    ASSERT(oam_entries[i].is_empty());
+                }
+            });
+
+        #ifdef ENABLE_ASSERTS
+            oam_entries_count = 0;
+            oam_entries_not_served_count = 0;
+        #endif
+
+        #ifdef ENABLE_DEBUGGER
+            scanline_oam_entries.clear();
+            timings.hblank = 456 - (timings.oam_scan + timings.pixel_transfer);
+        #endif*/
+
+        self.oam_scan.count = 0;
+        self.oam_scan.index = 0;
+    }
+
+    fn oam_scan_read_request(&mut self) {
+        assert!(self.oam_scan.index < 40);
+        self.oam.read_word_request(
+            OAM_START + u16::from(OAM_ENTRY_BYTES) * u16::from(self.oam_scan.index),
+        );
+    }
+
+    fn oam_scan_flush_read_request(&mut self) {
+        // Note that PPU cannot access OAM while DMA transfer is in progress; in that case
+        // it does not read at all and the oam registers will hold their old values.
+        if !self.oam.is_acquired_by_dma() {
+            self.reg_oam = self.oam.flush_read_word_request();
+        }
+
+        // Handle the new OAM entry
+        self.handle_oam_scan_entry();
+    }
+
+    fn handle_oam_scan_entry(&mut self) {
+        // Do nothing if 10 OAM entries have already been found
+        if self.oam_scan.count < 10 {
+            // Read OAM entry height
+            let obj_height: u8 = TILE_WIDTH << u8::from(self.registers.lcdc.obj_size());
+
+            // Check if the sprite is upon this scanline
+            let oam_entry_y: u8 = self.reg_oam.a;
+            let obj_y: i32 = i32::from(oam_entry_y) - i32::from(TILE_DOUBLE_HEIGHT);
+
+            if obj_y <= i32::from(self.registers.ly)
+                && i32::from(self.registers.ly) < obj_y + i32::from(obj_height)
+            {
+                let oam_entry_x: u8 = self.reg_oam.b;
+
+                // Push OAM entry
+                if oam_entry_x < 168 {
+                    self.oam_entries[oam_entry_x as usize].push(OamScanEntry {
+                        number: self.oam_scan.index,
+                        y: oam_entry_y,
+                        /*#if defined(ENABLE_DEBUGGER) || defined(ENABLE_ASSERTS)
+                            oam_entry_x
+                        #endif*/
+                    });
+
+                    /*#ifdef ENABLE_DEBUGGER
+                        scanline_oam_entries.emplace_back(oam_scan.index, oam_entry_y, oam_entry_x);
+                    #endif*/
+
+                    /*#ifdef ENABLE_ASSERTS
+                        ++oam_entries_count;
+                    #endif*/
+                }
+
+                self.oam_scan.count += 1;
+            }
+        }
+
+        self.oam_scan.index += 1;
     }
 
     // -------- Fetcher states ---------
@@ -1103,6 +2146,55 @@ impl Ppu {
         }
 
         self.fetcher_tick_selector = FetcherTickSelector::BgPrefetcherGetTile1;
+    }
+
+    fn bg_prefetcher_get_tile_1(&mut self) {
+        assert!(!self.is_fetching_sprite);
+        self.fetcher_tick_selector = FetcherTickSelector::BgPixelSliceFetcherGetTileDataLow0;
+    }
+
+    fn bg_pixel_slice_fetcher_get_tile_data_low_0(&mut self) {
+        assert!(!self.is_fetching_sprite);
+
+        // Note that fetcher determinate the tile data address to read both in
+        // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
+        // Therefore, changes to SCY or BG_WIN_TILE_DATA during these phases may
+        // have bitplane desync effects
+        // (e.g. read the low byte from a tile and the high byte from a different one).
+        // [mealybug/m3_scy_change, mealybug/m3_lcdc_tile_sel_change]
+        self.setup_bg_pixel_slice_fetcher_tile_data_address();
+
+        // Read tile data from VRAM.
+        {
+            self.read_bgwin_tile_data_low();
+        }
+
+        self.fetcher_tick_selector = FetcherTickSelector::BgPixelSliceFetcherGetTileDataLow1;
+    }
+
+    fn bg_pixel_slice_fetcher_get_tile_data_low_1(&mut self) {
+        assert!(!self.is_fetching_sprite);
+
+        self.fetcher_tick_selector = FetcherTickSelector::BgPixelSliceFetcherGetTileDataHigh0;
+    }
+
+    fn bg_pixel_slice_fetcher_get_tile_data_high_0(&mut self) {
+        assert!(!self.is_fetching_sprite);
+
+        // Note that fetcher determinate the tile data address to read both in
+        // GetTileDataLow and GetTileDataHigh just before access it from VRAM.
+        // Therefore, changes to SCY or BG_WIN_TILE_DATA during these phases may
+        // have bitplane desync effects
+        // (e.g. read the low byte from a tile and the high byte from a different one).
+        // [mealybug/m3_scy_change, mealybug/m3_lcdc_tile_sel_change]
+        self.setup_bg_pixel_slice_fetcher_tile_data_address();
+
+        {
+            // Read tile data from VRAM.
+            self.read_bgwin_tile_data_high();
+        }
+
+        self.fetcher_tick_selector = FetcherTickSelector::BgPixelSliceFetcherGetTileDataHigh1;
     }
 
     fn win_prefetcher_get_tile_0(&mut self) {
@@ -1137,6 +2229,20 @@ impl Ppu {
         self.fetcher_tick_selector = FetcherTickSelector::WinPrefetcherGetTile1;
     }
 
+    fn win_prefetcher_get_tile_1(&mut self) {
+        assert!(!self.is_fetching_sprite);
+        assert!(self.w.active_for_frame);
+        assert!(self.w.active);
+
+        // If the window is turned off, the fetcher switches back to the BG fetcher.
+        if !self.registers.lcdc.window_enabled() {
+            self.bg_prefetcher_get_tile_1();
+            return;
+        }
+
+        self.fetcher_tick_selector = FetcherTickSelector::WinPixelSliceFetcherGetTileDataLow0;
+    }
+
     fn bgwin_pixel_slice_fetcher_get_tile_data_high_1(&mut self) {
         assert!(!self.is_fetching_sprite);
 
@@ -1166,20 +2272,48 @@ impl Ppu {
         // [hacktix/strikethrough]
 
         // TODO: figure out exact timing of read request and read flush for obj prefetcher.
-        // (me) TODO: figure out some way to implement this. WATaBoy has no notion of a "read_word_request".
-        /*oam.read_word_request(
-            Specs::MemoryLayout::OAM::START
-                + OAM_ENTRY_BYTES * of.entry.number
-                + Specs::Bytes::OAM::TILE_NUMBER,
-        );*/
+        self.oam.read_word_request(
+            OAM_START
+                + u16::from(OAM_ENTRY_BYTES) * u16::from(self.of.entry.number)
+                + u16::from(BYTES_OAM_TILE_NUMBER),
+        );
 
         self.fetcher_tick_selector = FetcherTickSelector::ObjPrefetcherGetTile1;
     }
 
     // ------- Fetcher states helpers ---------
 
+    fn setup_obj_pixel_slice_fetcher_tile_data_address(&mut self) {
+        let is_double_height = self.registers.lcdc.obj_size();
+        let height_mask: u8 = if is_double_height { 0xF } else { 0x7 };
+
+        let obj_y: u8 = self.of.entry.y - TILE_DOUBLE_HEIGHT;
+
+        // The OBJ tile Y is always mapped within the range [0:height_mask].
+        let mut tile_y: u8 = (self.registers.ly - obj_y) & height_mask;
+
+        // (me) TODO: use a struct for attributes so I can get the Y_FLIP easier.
+        if (self.of.attributes & 0b0100_0000) > 0 {
+            // Take the opposite row within object height.
+            tile_y ^= height_mask;
+        }
+
+        // Last bit is ignored for 8x16 OBJs.
+        let tile_number: u8 = if is_double_height {
+            self.of.tile_number & 0b1111_1110
+        } else {
+            self.of.tile_number
+        };
+
+        let vram_tile_addr: u16 = u16::from(TILE_BYTES) * u16::from(tile_number);
+
+        self.psf.tile_data_vram_address =
+            vram_tile_addr + u16::from(TILE_ROW_BYTES) * u16::from(tile_y);
+    }
+
     fn setup_bg_pixel_slice_fetcher_tilemap_tile_address(&mut self) {
-        let tilemap_x: u8 = ((self.bwf.lx + self.registers.scx) / TILE_WIDTH) % TILEMAP_WIDTH;
+        let tilemap_x: u8 =
+            ((self.bwf.lx.wrapping_add(self.registers.scx)) / TILE_WIDTH) % TILEMAP_WIDTH;
         let tilemap_y: u8 =
             ((self.registers.ly + self.registers.scy) / TILE_HEIGHT) % TILEMAP_HEIGHT;
 
@@ -1200,6 +2334,7 @@ impl Ppu {
         #endif*/
     }
 
+    #[allow(clippy::identity_op)]
     fn setup_bg_pixel_slice_fetcher_tile_data_address(&mut self) {
         let vram_tile_addr: u16 = if self.registers.lcdc.bg_and_window_tiles() {
             // unsigned addressing mode with 0x8000 as (global) base address
@@ -1243,6 +2378,27 @@ impl Ppu {
         #endif*/
     }
 
+    #[allow(clippy::identity_op)]
+    fn setup_win_pixel_slice_fetcher_tile_data_address(&mut self) {
+        let vram_tile_addr: u16 = if self.registers.lcdc.bg_and_window_tiles() {
+            // unsigned addressing mode with 0x8000 as (global) base address
+            0x0000 + u16::from(TILE_BYTES) * u16::from(self.bwf.tile_number)
+        } else {
+            // signed addressing mode with 0x9000 as (global) base address
+            // (me) TODO: is this right?
+            (0x1000_u16).wrapping_add_signed(
+                i16::from(TILE_BYTES) * i16::from((self.bwf.tile_number).cast_signed()),
+            )
+        };
+
+        let tile_y = self.w.wly % TILE_HEIGHT;
+
+        assert!(tile_y < 8);
+
+        self.psf.tile_data_vram_address =
+            vram_tile_addr + u16::from(TILE_ROW_BYTES) * u16::from(tile_y);
+    }
+
     fn read_bgwin_tile_number_and_attributes(&mut self) {
         // (me) TODO: is this equivalent?
         /*bwf.tile_number = vram.read<0>(bwf.tilemap_tile_vram_addr);*/
@@ -1254,6 +2410,14 @@ impl Ppu {
     }
 
     fn read_bgwin_tile_data_high(&mut self) {
+        self.psf.tile_data_high = self.vram.vram[self.psf.tile_data_vram_address as usize + 1];
+    }
+
+    fn read_obj_tile_data_low(&mut self) {
+        self.psf.tile_data_low = self.vram.vram[self.psf.tile_data_vram_address as usize];
+    }
+
+    fn read_obj_tile_data_high(&mut self) {
         self.psf.tile_data_high = self.vram.vram[self.psf.tile_data_vram_address as usize + 1];
     }
 
@@ -1272,6 +2436,13 @@ impl Ppu {
         self.bwf.interrupted_fetch.has_data = true;
     }
 
+    fn restore_bg_win_fetch(&mut self) {
+        self.psf.tile_data_low = self.bwf.interrupted_fetch.tile_data_low;
+        self.psf.tile_data_high = self.bwf.interrupted_fetch.tile_data_high;
+        assert!(self.bwf.interrupted_fetch.has_data);
+        self.bwf.interrupted_fetch.has_data = false;
+    }
+
     fn write_lcdc(&mut self, value: u8) {
         let new_lcdc = LcdControl::from_bits(value);
 
@@ -1285,19 +2456,59 @@ impl Ppu {
             }
         }
 
+        // (me) TODO: DocBoy only sets the lower 7 bits here...
         self.registers.lcdc = new_lcdc;
     }
 
+    fn write_stat(&mut self, value: u8) {
+        // STAT write takes effect 1 T-Cycle later on DMG, and during this T-Cycle it behaves as if FF
+        // would have been written, i.e. all the STAT interrupts are enabled.
+        // Verified: it happens only in DMG, not in CGB DMG mode.
+        self.pending_write_stat.countdown = 1;
+        self.pending_write_stat.value = value;
+
+        self.registers.stat.set_lyc_int_select(true);
+        self.registers.stat.set_mode2_int_select(true);
+        self.registers.stat.set_mode1_int_select(true);
+        self.registers.stat.set_mode0_int_select(true);
+    }
+
     pub(super) fn read_byte(&self, index: u16) -> u8 {
+        // (me) TODO: Implement DocBoy's non-trivial STAT and LCDC reads.
         match index {
+            LCDC => self.registers.lcdc.into_bits(),
+            STAT => self.registers.stat.into_bits() | 0b1000_0000, // First bit pulled high.
+            SCY => self.registers.scy,
+            SCX => self.registers.scx,
             LY => self.registers.ly,
+            LYC => self.registers.lyc,
+            BGP => self.registers.bgp.into(),
+            OBP0 => self.registers.obp0.into(),
+            OBP1 => self.registers.obp1.into(),
+            WY => self.registers.wy,
+            WX => self.registers.wx,
+            // (me) TODO: Ignore reads from VRAM when access is blocked.
+            VRAM_START..VRAM_END => self.vram.vram[(index - VRAM_START) as usize],
             _ => unreachable!(),
         }
     }
 
     pub(super) fn write_byte(&mut self, index: u16, value: u8) {
         match index {
+            // (me) TODO: Ignore writes to VRAM when access is blocked.
+            VRAM_START..VRAM_END => self.vram.vram[(index - VRAM_START) as usize] = value,
+            // (me) TODO: Ignore writes to OAM when access is blocked.
+            OAM_START..OAM_END => self.oam.oam[(index - OAM_START) as usize] = value,
             LCDC => self.write_lcdc(value),
+            STAT => self.write_stat(value),
+            SCY => self.registers.scy = value,
+            SCX => self.registers.scx = value,
+            LYC => self.registers.lyc = value,
+            BGP => self.registers.bgp = value.into(),
+            OBP0 => self.registers.obp0 = value.into(),
+            OBP1 => self.registers.obp1 = value.into(),
+            WY => self.registers.wy = value,
+            WX => self.registers.wx = value,
             _ => unreachable!(),
         }
     }
@@ -1306,6 +2517,8 @@ impl Ppu {
     #[must_use]
     pub fn debug_read_byte(&self, index: u16) -> u8 {
         match index {
+            LCDC => self.registers.lcdc.into_bits(),
+            STAT => self.registers.stat.into_bits(),
             LY => self.registers.ly,
             _ => unreachable!(),
         }
@@ -1335,6 +2548,11 @@ impl Default for Ppu {
             last_wx: IoRegisters::default().wx,
             last_lcdc: IoRegisters::default().lcdc,
 
+            pending_write_stat: PendingWrite {
+                countdown: 0,
+                value: 0,
+            },
+
             bg_fifo: VecDeque::with_capacity(8),
             obj_fifo: VecDeque::with_capacity(8),
 
@@ -1347,6 +2565,12 @@ impl Default for Ppu {
 
             is_glitched_line_0: false,
             glitched_line_0_hblank_delay: 0,
+
+            vblank_last_line_stat_mode_hblank_glitch: false,
+
+            reg_oam: OamBusWord { a: 0, b: 0 },
+
+            oam_scan: OamScan { count: 0, index: 0 },
 
             pixel_transfer: PixelTransfer {
                 initial_scx: InitialScx {
@@ -1401,10 +2625,15 @@ impl Default for Ppu {
                     .into_boxed_slice()
                     .try_into()
                     .unwrap(),
+
+                address: 0,
+
                 acquired_by_ppu: false,
+                acquired_by_dma: false,
             },
-            // Buffer of greyscale pixel values, i.e. what the PPU would output to the LCD.
-            lcd_buffer: vec![0; SCREEN_SIZE],
+            dma_controller: Dma::default(),
+            lcd: Lcd::default(),
+            interrupts: 0,
             cycles: 0,
         }
     }

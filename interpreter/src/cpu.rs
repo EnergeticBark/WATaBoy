@@ -111,13 +111,13 @@ impl Cpu {
         self.memory.update_joypad(); // Is this the best place to put this?
 
         if self.halted {
-            let t_cycles_until_exit = self.memory.next_interrupt.saturating_sub(self.memory.clock);
+            /*let t_cycles_until_exit = self.memory.next_interrupt.saturating_sub(self.memory.clock);
             let m_cycles_until_exit = t_cycles_until_exit / 4;
 
             if m_cycles_until_exit > 0 {
                 self.memory
                     .increment_timers((m_cycles_until_exit).try_into().unwrap());
-            }
+            }*/
 
             // DMG checks interrupt flags *between* M-Cycles in halt mode.
             self.memory.half_increment_timers();

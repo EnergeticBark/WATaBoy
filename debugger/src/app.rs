@@ -201,7 +201,7 @@ impl eframe::App for DebuggerApp {
             self.screen.set(
                 ColorImage::from_gray(
                     [SCREEN_WIDTH as usize, SCREEN_HEIGHT as usize],
-                    &self.dmg_state.memory.ppu.lcd_buffer,
+                    &self.dmg_state.memory.ppu.lcd.buffer,
                 ),
                 TextureOptions::NEAREST,
             );
