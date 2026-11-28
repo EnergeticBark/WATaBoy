@@ -1,7 +1,3 @@
-mod waking_counters;
-#[cfg(feature = "waking-counters")]
-use waking_counters::WakingCounter;
-
 use std::hint::cold_path;
 
 use crate::addressable::Addressable;
@@ -36,10 +32,6 @@ pub struct AddressBus {
     pub next_interrupt: u64,
     #[rkyv(with = Skip)]
     pub dma: Dma,
-    #[cfg(feature = "waking-counters")]
-    pub waking_reads: WakingCounter,
-    #[cfg(feature = "waking-counters")]
-    pub waking_writes: WakingCounter,
 }
 
 /// See: <https://gbdev.io/pandocs/Memory_Map.html#echo-ram>
@@ -64,33 +56,28 @@ impl AddressBus {
     fn read_special(&mut self, index: u16) -> u8 {
         match index {
             // Delegate reads to the PPU.
-            BGP | OBP0 | OBP1 | WY | WX => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_reads.log_access(index);
-            
-
-                self.ppu.read_byte(index)
-            }
-            
-            // Delegate reads to the PPU.
-            VRAM_START..VRAM_END | OAM_START..OAM_END | LCDC | STAT | SCY | SCX | LYC | LY  => {
-                self.ppu.read_byte(index)
-            }
+            VRAM_START..VRAM_END
+            | OAM_START..OAM_END
+            | LCDC
+            | STAT
+            | SCY
+            | SCX
+            | LY
+            | LYC
+            | BGP
+            | OBP0
+            | OBP1
+            | WY
+            | WX => self.ppu.read_byte(index),
 
             // Delegate reads to the timers
             DIV | TIMA | TMA | TAC => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_reads.log_access(index);
-
                 self.timers
                     .catch_up(self.clock, &mut self.buffer[IF as usize]);
                 self.timers.read_byte(index, self.clock)
             }
 
             IF => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_reads.log_access(index);
-
                 // TODO: I should probably catch up the PPU here too...
                 // 3/25/25 update: Actually, I could *selectively* update components here based on which bits will actually change. >:3
                 self.timers
@@ -162,9 +149,6 @@ impl AddressBus {
 
             // Delegate writes to the timers.
             DIV | TIMA | TMA | TAC => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
                 self.timers
                     .catch_up(self.clock, &mut self.buffer[IF as usize]);
                 self.timers.write_byte(index, value, self.clock);
@@ -172,9 +156,6 @@ impl AddressBus {
             }
 
             IF => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
                 // If we don't catch up the components now, the value we're writing may get overwritten by a stale flag when we catch up later.
                 // TODO: I should probably catch up the timers here too...
                 //self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
@@ -199,33 +180,8 @@ impl AddressBus {
             // TODO: HEY!!! Optimization idea: if we're writing a value that's identical to the current value,
             // we don't actually need to catch up the component, because nothing has changed.
             // Pokemon Blue updates the value of SCX, SCY, and WY on the title screen what seems several times per frame.
-            LCDC => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
+            LCDC | STAT | SCY | SCX | LYC | BGP | OBP0 | OBP1 | WY | WX => {
                 self.ppu.write_byte(index, value);
-            }
-            STAT  => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
-                /*self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);*/
-                self.ppu.write_byte(index, value);
-
-                /*if !self.ppu.is_disabled() {
-                    self.ppu
-                        .update_stat_interrupt(&mut self.buffer[IF as usize]);
-                }
-
-                self.ppu_est_next_intr();*/
-            }
-            SCY | SCX | LYC | BGP | OBP0 | OBP1 | WY | WX => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
-                //self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
-                self.ppu.write_byte(index, value);
-                //self.ppu_est_next_intr();
             }
 
             // There is *nothing* at these addresses, so they don't have names.
@@ -234,9 +190,6 @@ impl AddressBus {
                 self.buffer[index as usize] = value | 0b1111_1111;
             }
             IE => {
-                #[cfg(feature = "waking-counters")]
-                self.waking_writes.log_access(index);
-
                 //self.ppu.catch_up(self.clock, &mut self.buffer[IF as usize]);
                 self.timers
                     .catch_up(self.clock, &mut self.buffer[IF as usize]);
@@ -383,10 +336,6 @@ impl Default for AddressBus {
             clock: 0,
             next_interrupt: 0,
             dma: Dma::default(),
-            #[cfg(feature = "waking-counters")]
-            waking_reads: WakingCounter::default(),
-            #[cfg(feature = "waking-counters")]
-            waking_writes: WakingCounter::default(),
         }
     }
 }

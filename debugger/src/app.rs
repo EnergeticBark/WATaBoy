@@ -1,10 +1,10 @@
 use crate::dnd_rom::handle_dropped_rom;
+use crate::interrupts;
 use crate::memory::draw_memory_table;
 use crate::oam::draw_oam_table;
 use crate::registers::draw_register_table;
 use crate::tile_map::{draw_tile_map_0, draw_tile_map_1};
 use crate::tiles::draw_tile_table;
-use crate::{interrupts, waking_ppu, waking_timers};
 use eframe::epaint::textures::TextureOptions;
 use eframe::epaint::{Color32, ColorImage};
 use egui::{Key, Slider, TextureHandle, Ui};
@@ -185,16 +185,6 @@ impl eframe::App for DebuggerApp {
             .open(&mut self.interrupts_open)
             .show(ui, |ui| {
                 interrupts::show(ui, &self.dmg_state);
-            });
-        egui::Window::new("Waking PPU")
-            .open(&mut self.waking_ppu_open)
-            .show(ui, |ui| {
-                waking_ppu::show(ui, &self.dmg_state);
-            });
-        egui::Window::new("Waking Timers")
-            .open(&mut self.waking_timers_open)
-            .show(ui, |ui| {
-                waking_timers::show(ui, &self.dmg_state);
             });
 
         egui::Window::new("PPU Output").show(ui, |ui| {
